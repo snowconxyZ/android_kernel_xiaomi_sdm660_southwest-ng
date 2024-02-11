@@ -907,3 +907,11 @@ config MEMFD_ASHMEM_SHIM
 	  now memfds passed to them.
 
 	  Unless you are running Android, say N.
+
+config OPLUS_MM_HACKS
+	bool "Enable OnePlus memory management tweaks"
+	default y
+	help
+	  Use separate swappiness for direct reclaim, adjust reclaim throttling
+	  and inactive list sizing, disable swap readahead by default, and
+	  allow up to eight pages per zspage.

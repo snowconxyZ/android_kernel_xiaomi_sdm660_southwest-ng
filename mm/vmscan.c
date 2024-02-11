@@ -187,6 +187,12 @@ int kswapd_threads_current = DEF_KSWAPD_THREADS_PER_NODE;
  * From 0 .. 200.  Higher means more swappy.
  */
 int vm_swappiness = 60;
+
+#ifdef CONFIG_OPLUS_MM_HACKS
+/* Direct reclaim swappiness, from 0 to 200. */
+int direct_vm_swappiness = 160;
+#endif /* CONFIG_OPLUS_MM_HACKS */
+
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -2008,6 +2014,10 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
  */
 static int current_may_throttle(void)
 {
+#ifdef CONFIG_OPLUS_MM_HACKS
+	if (current->signal->oom_score_adj < 0)
+		return 0;
+#endif /* CONFIG_OPLUS_MM_HACKS */
 	return !(current->flags & PF_LESS_THROTTLE) ||
 		current->backing_dev_info == NULL ||
 		bdi_write_congested(current->backing_dev_info);
@@ -2351,8 +2361,13 @@ static bool inactive_list_is_low(struct lruvec *lruvec, bool file,
 		inactive_ratio = 0;
 	} else {
 		gb = (inactive + active) >> (30 - PAGE_SHIFT);
+#ifdef CONFIG_OPLUS_MM_HACKS
+		if (file && gb)
+			inactive_ratio = min(2UL, int_sqrt(10 * gb));
+#else
 		if (gb)
 			inactive_ratio = int_sqrt(10 * gb);
+#endif /* CONFIG_OPLUS_MM_HACKS */
 		else
 			inactive_ratio = 1;
 	}
@@ -2378,6 +2393,29 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru);
 }
 
+static bool reclaim_swap_low(struct mem_cgroup *memcg)
+{
+	long limit = 0;
+
+#ifdef CONFIG_OPLUS_MM_HACKS
+	/* Reserve the last 1/64 of swap during reclaim. */
+	limit = total_swap_pages >> 6;
+#endif
+	return mem_cgroup_get_nr_swap_pages(memcg) <= limit;
+}
+
+static int reclaim_swappiness(struct mem_cgroup *memcg, struct scan_control *sc)
+{
+	int swappiness = mem_cgroup_swappiness(memcg);
+
+#ifdef CONFIG_OPLUS_MM_HACKS
+	/* Preserve an explicit no-swap policy during cgroup reclaim. */
+	if (!current_is_kswapd() && (global_reclaim(sc) || swappiness))
+		return READ_ONCE(direct_vm_swappiness);
+#endif
+	return swappiness;
+}
+
 enum scan_balance {
 	SCAN_EQUAL,
 	SCAN_FRACT,
@@ -2398,7 +2436,7 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 			   struct scan_control *sc, unsigned long *nr,
 			   unsigned long *lru_pages)
 {
-	int swappiness = mem_cgroup_swappiness(memcg);
+	int swappiness = reclaim_swappiness(memcg, sc);
 	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	u64 fraction[ANON_AND_FILE];
 	u64 denominator = 0;	/* gcc */
@@ -2409,8 +2447,7 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	unsigned long ap, fp;
 	enum lru_list lru;
 
-	/* If we have no swap space, do not bother scanning anon pages. */
-	if (!sc->may_swap || mem_cgroup_get_nr_swap_pages(memcg) <= 0) {
+	if (!sc->may_swap || reclaim_swap_low(memcg)) {
 		scan_balance = SCAN_FILE;
 		goto out;
 	}
@@ -2655,13 +2692,13 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
-	if (mem_cgroup_get_nr_swap_pages(memcg) <= 0) {
+	if (reclaim_swap_low(memcg)) {
 		count_vm_event(current_is_kswapd() ? LRU_KSWAPD_SWAP_FULL:
 						     LRU_DIRECT_SWAP_FULL);
  		return 0;
 	}
 
-	return mem_cgroup_swappiness(memcg);
+	return reclaim_swappiness(memcg, sc);
 }
 
 static int get_nr_gens(struct lruvec *lruvec, int type)

@@ -719,10 +719,15 @@ static void set_load_weight(struct task_struct *p, bool update_load)
 		return;
 	}
 
-	/*
-	 * SCHED_OTHER tasks have to update their load when changing their
-	 * weight
-	 */
+#ifdef CONFIG_SCHED_BORE
+	if (fair_policy(p->policy))
+		prio = bore_prio(p);
+
+	/* A new task has no load contribution to remove from its cfs_rq. */
+	if (p->state == TASK_NEW)
+		update_load = false;
+#endif
+	/* Update the load of existing fair tasks when changing their weight. */
 	if (update_load && p->sched_class == &fair_sched_class) {
 		reweight_task(p, prio);
 	} else {
@@ -3190,9 +3195,6 @@ int wake_up_state(struct task_struct *p, unsigned int state)
 }
 
 #ifdef CONFIG_SCHED_BORE
-extern u8   sched_burst_fork_atavistic;
-extern uint sched_burst_cache_lifetime;
-
 static void __init sched_init_bore(void) {
 	init_task.se.burst_time = 0;
 	init_task.se.prev_burst_penalty = 0;
@@ -3202,10 +3204,13 @@ static void __init sched_init_bore(void) {
 	init_task.se.child_burst_last_cached = 0;
 }
 
-void inline sched_fork_bore(struct task_struct *p) {
+static void sched_fork_bore(struct task_struct *p)
+{
 	p->se.burst_time = 0;
 	p->se.curr_burst_penalty = 0;
-	p->se.burst_score = 0;
+	/* Keep the score paired with the copied weight until inheritance. */
+	p->se.child_burst = 0;
+	p->se.child_burst_cnt = 0;
 	p->se.child_burst_last_cached = 0;
 }
 
@@ -3287,7 +3292,8 @@ static void update_child_burst_topological(
 	*asum += sum;
 }
 
-static inline u8 __inherit_burst_topological(struct task_struct *p, u64 now) {
+static inline u8 __inherit_burst_topological(struct task_struct *p, u64 now,
+					     u32 depth) {
 	struct task_struct *anc = p->real_parent;
 	u32 cnt = 0, sum = 0;
 
@@ -3296,28 +3302,44 @@ static inline u8 __inherit_burst_topological(struct task_struct *p, u64 now) {
 
 	if (child_burst_cache_expired(anc, now))
 		update_child_burst_topological(
-			anc, now, sched_burst_fork_atavistic - 1, &cnt, &sum);
+			anc, now, depth - 1, &cnt, &sum);
 
 	return anc->se.child_burst;
 }
 
 static inline void inherit_burst(struct task_struct *p) {
 	u8 burst_cache;
+	u32 depth = READ_ONCE(sched_burst_fork_atavistic);
 	u64 now = ktime_get_ns();
 
 	read_lock(&tasklist_lock);
-	burst_cache = likely(sched_burst_fork_atavistic)?
-		__inherit_burst_topological(p, now):
+	burst_cache = likely(depth) ?
+		__inherit_burst_topological(p, now, depth) :
 		__inherit_burst_direct(p, now);
 	read_unlock(&tasklist_lock);
 
 	p->se.prev_burst_penalty = max(p->se.prev_burst_penalty, burst_cache);
 }
 
-static void sched_post_fork_bore(struct task_struct *p) {
+static void sched_post_fork_bore(struct task_struct *p)
+{
 	if (p->sched_class == &fair_sched_class)
 		inherit_burst(p);
 	p->se.burst_penalty = p->se.prev_burst_penalty;
+}
+
+/* Called with pi_lock held, before CPU selection and the first PELT attach. */
+static void init_burst_weight(struct task_struct *p)
+{
+	p->se.burst_score = p->se.burst_penalty >> 2;
+	if (p->sched_class != &fair_sched_class)
+		return;
+
+	set_load_weight(p, false);
+#ifdef CONFIG_SMP
+	if (p->se.avg.load_avg != scale_load_down(p->se.load.weight))
+		init_entity_runnable_average(&p->se);
+#endif
 }
 #endif // CONFIG_SCHED_BORE
 
@@ -3617,6 +3639,9 @@ void wake_up_new_task(struct task_struct *p)
 	add_new_task_to_grp(p);
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
 
+#ifdef CONFIG_SCHED_BORE
+	init_burst_weight(p);
+#endif
 	p->state = TASK_RUNNING;
 #ifdef CONFIG_SMP
 	/*

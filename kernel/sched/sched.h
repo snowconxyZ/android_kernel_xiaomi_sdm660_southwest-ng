@@ -2007,6 +2007,18 @@ extern void init_sched_fair_class(void);
 
 extern void reweight_task(struct task_struct *p, int prio);
 
+#ifdef CONFIG_SCHED_BORE
+extern uint sched_burst_fork_atavistic;
+extern uint sched_burst_cache_lifetime;
+
+static inline int bore_prio(const struct task_struct *p)
+{
+	int base = p->static_prio - MAX_RT_PRIO;
+
+	return min(NICE_WIDTH - 1, base + p->se.burst_score);
+}
+#endif
+
 extern void resched_curr(struct rq *rq);
 extern void resched_cpu(int cpu);
 

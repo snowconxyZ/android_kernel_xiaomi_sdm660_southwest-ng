@@ -189,24 +189,23 @@ static inline u32 calc_burst_penalty(u64 burst_time) {
 	return min(MAX_BURST_PENALTY, scaled_penalty);
 }
 
-static inline u64 scale_slice(u64 delta, struct sched_entity *se) {
-	return mul_u64_u32_shr(delta, sched_prio_to_wmult[se->burst_score], 22);
-}
-
 static inline struct task_struct *task_of(struct sched_entity *se);
 
-static void update_burst_score(struct sched_entity *se) {
+static void update_burst_score(struct sched_entity *se)
+{
 	struct task_struct *p;
-	u8 prio, prev_prio, new_prio;
+	u8 score = se->burst_penalty >> 2;
+	int prev_prio, new_prio;
 
-	if (!entity_is_task(se)) return;
+	if (!entity_is_task(se) || score == se->burst_score)
+		return;
 	p = task_of(se);
-	prio = p->static_prio - MAX_RT_PRIO;
-	prev_prio = min(39, prio + se->burst_score);
+	prev_prio = bore_prio(p);
+	se->burst_score = score;
+	if (idle_policy(p->policy))
+		return;
 
-	se->burst_score = se->burst_penalty >> 2;
-
-	new_prio = min(39, prio + se->burst_score);
+	new_prio = bore_prio(p);
 	if (new_prio != prev_prio)
 		reweight_task(p, new_prio);
 }
@@ -8711,35 +8710,22 @@ static void yield_task_fair(struct rq *rq)
 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
 	struct sched_entity *se = &curr->se;
 
-	/*
-	 * Are we the only task in the tree?
-	 */
-#if !defined(CONFIG_SCHED_BORE)
-	if (unlikely(rq->nr_running == 1))
+	/* A yield ends the burst even when there is no other runnable task. */
+	if (!IS_ENABLED(CONFIG_SCHED_BORE) && unlikely(rq->nr_running == 1))
 		return;
 
-	clear_buddies(cfs_rq, se);
-#endif // CONFIG_SCHED_BORE
-
-	update_rq_clock(rq);
-	/*
-	 * Update run-time statistics of the 'current'.
-	 */
-	update_curr(cfs_rq);
+	if (IS_ENABLED(CONFIG_SCHED_BORE) || curr->policy != SCHED_BATCH) {
+		update_rq_clock(rq);
+		update_curr(cfs_rq);
 #ifdef CONFIG_SCHED_BORE
-	restart_burst(se);
-	if (unlikely(rq->nr_running == 1))
-		return;
+		restart_burst(se);
+		if (unlikely(rq->nr_running == 1))
+			return;
+#endif
+		rq_clock_skip_update(rq);
+	}
 
 	clear_buddies(cfs_rq, se);
-#endif // CONFIG_SCHED_BORE
-	/*
-	 * Tell update_rq_clock() that we've just updated,
-	 * so we don't do microscopic update in schedule()
-	 * and double the fastpath cost.
-	 */
-	rq_clock_skip_update(rq);
-
 	set_skip_buddy(se);
 }
 
@@ -12430,9 +12416,6 @@ static void task_fork_fair(struct task_struct *p)
 		update_curr(cfs_rq);
 		se->vruntime = curr->vruntime;
 	}
-#ifdef CONFIG_SCHED_BORE
-	update_burst_score(se);
-#endif // CONFIG_SCHED_BORE
 	place_entity(cfs_rq, se, 1);
 
 	if (sysctl_sched_child_runs_first && curr && entity_before(curr, se)) {

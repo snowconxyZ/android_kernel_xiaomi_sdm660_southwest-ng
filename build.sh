@@ -233,7 +233,7 @@ cp "$IMAGE" "$AK3_DIR/"
 echo -e "  ${GREEN}✅ Image.gz-dtb disalin${RESET}"
 
 # Buat flashable ZIP
-ZIP_NAME="SuperExotic-${DATE}.zip"
+ZIP_NAME="SuperJettz-${DATE}.zip"
 cd "$AK3_DIR" || exit 1
 zip -r9 "$KERNEL_DIR/$ZIP_NAME" . -x "*.git*" 2>&1 | tee -a "$BUILD_LOG"
 cd "$KERNEL_DIR" || exit 1
